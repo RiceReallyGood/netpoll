@@ -113,6 +113,15 @@ func (c *connection) inputAck(n int) (err error) {
 		needTrigger = c.onRequest()
 	}
 	if needTrigger && length >= int(atomic.LoadInt64(&c.waitReadSize)) {
+		// mesh-lab 打点：数据已进 LinkBuffer，即将通知等待方。
+		// 记在 triggerRead 之前——channel 发送就是与 RPC goroutine 之间的
+		// 同步边，之后再写就没有可见性保证了。
+		//
+		// 这个点与 Kitex 侧 mesh_first_byte 之差 = **goroutine 调度延迟**，
+		// 是整套插桩里唯一能量出「数据到了但还没被调度起来」的地方。
+		if c.readProbe.active() {
+			c.readProbe.markTrigger()
+		}
 		c.triggerRead(nil)
 	}
 	return nil

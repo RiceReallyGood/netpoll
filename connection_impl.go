@@ -53,6 +53,9 @@ type connection struct {
 	maxSize       int       // The maximum size of data between two Release().
 	bookSize      int       // The size of data that can be read at once.
 	state         connState // Connection state should be changed sequentially.
+
+	// mesh-lab 打点：读路径各阶段时刻。见 probe_meshlab.go。
+	readProbe ReadProbe
 }
 
 var (
@@ -407,6 +410,7 @@ func (c *connection) initFDOperator() {
 	op.OnRead, op.OnWrite, op.OnHup = nil, nil, c.onHup
 	op.Inputs, op.InputAck = c.inputs, c.inputAck
 	op.Outputs, op.OutputAck = c.outputs, c.outputAck
+	op.Probe = &c.readProbe // mesh-lab 打点
 	c.operator = op
 }
 

@@ -68,6 +68,10 @@ type defaultPoll struct {
 	// fns for handle events
 	Reset   func(size, caps int)
 	Handler func(events []epollevent) (closed bool)
+
+	// mesh-lab 打点：本轮 EpollWait 返回的时刻（相对 probeBase 的纳秒数），
+	// 由 Wait 写、handler 读。同一个 poller goroutine 串行访问，无需同步。
+	probeWake int64
 }
 
 type pollArgs struct {
@@ -98,6 +102,11 @@ func (p *defaultPoll) Wait() (err error) {
 			p.Reset(p.size<<1, caps)
 		}
 		n, err = EpollWait(p.fd, p.events, msec)
+		// mesh-lab 打点：epoll 唤醒后用户态第一个可记录的时刻。
+		// 这一刀把「对端真的还没回」和「已经回了但还没轮到我」分开。
+		if probeAnyActive() {
+			p.probeWake = probeNow()
+		}
 		if err != nil && err != syscall.EINTR {
 			return err
 		}
@@ -153,9 +162,24 @@ func (p *defaultPoll) handler(events []epollevent) (closed bool) {
 				operator.OnRead(p)
 			} else if operator.Inputs != nil {
 				// for connection
+				// mesh-lab 打点：轮到本连接。与 probeWake 之差 = 同批事件里
+				// 排在前面的连接占用的时间，即事件循环内的排队。
+				probing := operator.Probe.active()
+				if probing {
+					operator.Probe.setEpollWake(p.probeWake)
+					operator.Probe.markDispatch()
+				}
 				bs := operator.Inputs(p.barriers[i].bs)
 				if len(bs) > 0 {
+					// 括住 readv 系统调用本身。ioread 内部是单次 readv，
+					// 不像 Envoy 那边是循环，所以这里就是纯 syscall 耗时。
+					if probing {
+						operator.Probe.markReadvStart()
+					}
 					n, err := ioread(operator.FD, bs, p.barriers[i].ivs)
+					if probing {
+						operator.Probe.markReadvDone()
+					}
 					operator.InputAck(n)
 					totalRead += n
 					if err != nil {

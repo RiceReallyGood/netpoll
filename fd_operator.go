@@ -40,6 +40,10 @@ type FDOperator struct {
 	Outputs   func(vs [][]byte) (rs [][]byte, supportZeroCopy bool)
 	OutputAck func(n int) (err error)
 
+	// mesh-lab 打点：指向所属 connection 的读探针槽。
+	// 非连接类 operator（如唤醒用的 pipe fd）为 nil，ReadProbe 的方法容忍 nil 接收者。
+	Probe *ReadProbe
+
 	// poll is the registered location of the file descriptor.
 	poll Poll
 
