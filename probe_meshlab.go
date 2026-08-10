@@ -188,3 +188,135 @@ func (c *connection) LoadReadProbe() ReadProbeSnapshot {
 	snap.Trigger = probeBase.Add(time.Duration(tg))
 	return snap
 }
+
+// ─────────────────────────── 写路径 ───────────────────────────
+//
+// 写路径与读路径有一个根本差别，**决定了它简单得多**：
+//
+//	读：时间戳由 poller goroutine 采集，RPC goroutine 事后来取 —— 跨 goroutine，
+//	    必须原子槽位 + 一致性校验，而且采样状态在读发生时还不可知。
+//	写：Flush 由 RPC goroutine **同步调用**，全程在同一个 goroutine 上，
+//	    而且此刻 trace 早已绑定 —— 采样已知，可以精确按 RPC 开关，零常驻开销。
+//
+// 唯一的例外是「没写完」：`flush()` 会注册 EPOLLOUT 并阻塞在 waitFlush 上，
+// 后续的写由 poller 通过 outputs/outputAck 完成。那条路**没有拆开**，
+// 只用 Waited 标志出来，让分析侧知道这条样本的分解不完整。
+// 小报文场景下一次 sendmsg 就写完，实测走不到那条路。
+//
+// 字段仍用原子访问：慢路径上 poller 会并发碰这个连接。
+
+// WriteProbe 是挂在连接上的写路径槽位。
+type WriteProbe struct {
+	on int32
+
+	flushStart  int64
+	writevStart int64
+	writevDone  int64
+	flushDone   int64
+	writes      int64 // sendmsg 调用次数，>1 表示发生了部分写
+	waited      int32 // 是否走了 EPOLLOUT 慢路径
+}
+
+func (p *WriteProbe) active() bool {
+	return p != nil && atomic.LoadInt32(&p.on) == 1
+}
+
+func (p *WriteProbe) markFlushStart() { atomic.StoreInt64(&p.flushStart, probeNow()) }
+func (p *WriteProbe) markFlushDone()  { atomic.StoreInt64(&p.flushDone, probeNow()) }
+func (p *WriteProbe) markWaited()     { atomic.StoreInt32(&p.waited, 1) }
+
+// markWritevStart 只记**第一次** sendmsg 的起点。
+// 部分写时后面还会有若干次，那些由 writes 计数体现，起点保持不变，
+// 这样 writevStart→writevDone 覆盖的是全部系统调用而不是最后一次。
+func (p *WriteProbe) markWritevStart() {
+	if atomic.LoadInt64(&p.writevStart) == 0 {
+		atomic.StoreInt64(&p.writevStart, probeNow())
+	}
+	atomic.AddInt64(&p.writes, 1)
+}
+
+func (p *WriteProbe) markWritevDone() { atomic.StoreInt64(&p.writevDone, probeNow()) }
+
+func (p *WriteProbe) reset() {
+	atomic.StoreInt64(&p.flushStart, 0)
+	atomic.StoreInt64(&p.writevStart, 0)
+	atomic.StoreInt64(&p.writevDone, 0)
+	atomic.StoreInt64(&p.flushDone, 0)
+	atomic.StoreInt64(&p.writes, 0)
+	atomic.StoreInt32(&p.waited, 0)
+}
+
+// WriteProbeSnapshot 是一次 Flush 中各阶段的时刻。
+//
+// 相邻两项之差的含义：
+//
+//	FlushStart  → WritevStart   LinkBuffer 链表整理 + 拼 iovec
+//	WritevStart → WritevDone    sendmsg 系统调用（Writes 次的总和）
+//	WritevDone  → FlushDone     Skip/Release 缓冲区回收（Waited 时还含 EPOLLOUT 等待）
+//
+// 这正是「Go 侧写 socket 比 Envoy 贵 7–10 倍」一直查不出原因的那一坨：
+// 此前 Kitex 的 mesh_socket_write_start/finish 把这三段括在一起。
+type WriteProbeSnapshot struct {
+	FlushStart  time.Time
+	WritevStart time.Time
+	WritevDone  time.Time
+	FlushDone   time.Time
+
+	// Writes 是 sendmsg 的调用次数。>1 表示发生了部分写。
+	Writes int64
+	// Waited 表示走了 EPOLLOUT 慢路径，后续的写发生在 poller 上，**没有拆开**。
+	Waited bool
+
+	// Consistent：四个时刻均非零且单调不减。
+	Consistent bool
+}
+
+// WriteProbeConn 与 ReadProbeConn 同理，刻意不并进 Connection 接口。
+type WriteProbeConn interface {
+	SetWriteProbe(on bool)
+	LoadWriteProbe() WriteProbeSnapshot
+}
+
+// SetWriteProbe implements WriteProbeConn.
+//
+// 与读探针不同，这里**不动 probeActive** —— 那个全局计数是给 poller 热路径
+// 做前置判断用的，写路径压根不在 poller 上，没有那个开销可省。
+func (c *connection) SetWriteProbe(on bool) {
+	if on {
+		c.writeProbe.reset()
+		atomic.StoreInt32(&c.writeProbe.on, 1)
+		return
+	}
+	atomic.StoreInt32(&c.writeProbe.on, 0)
+}
+
+// LoadWriteProbe implements WriteProbeConn.
+func (c *connection) LoadWriteProbe() WriteProbeSnapshot {
+	p := &c.writeProbe
+	fs := atomic.LoadInt64(&p.flushStart)
+	ws := atomic.LoadInt64(&p.writevStart)
+	wd := atomic.LoadInt64(&p.writevDone)
+	fd := atomic.LoadInt64(&p.flushDone)
+
+	snap := WriteProbeSnapshot{
+		Writes: atomic.LoadInt64(&p.writes),
+		Waited: atomic.LoadInt32(&p.waited) == 1,
+	}
+	snap.Consistent = fs > 0 && fs <= ws && ws <= wd && wd <= fd
+	// 与读侧不同，这里**不一致也照样把时刻带回去**：写路径不跨 goroutine，
+	// 不存在撕裂，不一致只意味着某一段没走到（例如 Flush 提前返回）。
+	// 逐个判零交给消费方，比整体丢弃更能说明问题出在哪一段。
+	if fs > 0 {
+		snap.FlushStart = probeBase.Add(time.Duration(fs))
+	}
+	if ws > 0 {
+		snap.WritevStart = probeBase.Add(time.Duration(ws))
+	}
+	if wd > 0 {
+		snap.WritevDone = probeBase.Add(time.Duration(wd))
+	}
+	if fd > 0 {
+		snap.FlushDone = probeBase.Add(time.Duration(fd))
+	}
+	return snap
+}

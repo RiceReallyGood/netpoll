@@ -55,7 +55,8 @@ type connection struct {
 	state         connState // Connection state should be changed sequentially.
 
 	// mesh-lab 打点：读路径各阶段时刻。见 probe_meshlab.go。
-	readProbe ReadProbe
+	readProbe  ReadProbe
+	writeProbe WriteProbe // mesh-lab 打点：写路径，见 probe_meshlab.go
 }
 
 var (
@@ -270,6 +271,11 @@ func (c *connection) Flush() error {
 	}
 	defer c.unlock(flushing)
 
+	// mesh-lab 打点：这里才是 netpoll 写路径的起点。Kitex 的
+	// mesh_socket_write_start 记在更外层，中间还隔着 bufWriter 的封装。
+	if c.writeProbe.active() {
+		c.writeProbe.markFlushStart()
+	}
 	c.outputBuffer.Flush()
 	return c.flush()
 }
@@ -520,8 +526,15 @@ func (c *connection) flush() error {
 	if c.outputBuffer.IsEmpty() {
 		return nil
 	}
+	// GetBytes 遍历 LinkBuffer 链表拼出 iovec —— flushStart 到这里就是它的耗时。
 	bs := c.outputBuffer.GetBytes(c.outputBarrier.bs)
+	if c.writeProbe.active() {
+		c.writeProbe.markWritevStart()
+	}
 	n, err := sendmsg(c.fd, bs, c.outputBarrier.ivs, false)
+	if c.writeProbe.active() {
+		c.writeProbe.markWritevDone()
+	}
 	if err != nil && err != syscall.EAGAIN {
 		return Exception(err, "when flush")
 	}
@@ -534,14 +547,27 @@ func (c *connection) flush() error {
 	}
 	// return if write all buffer.
 	if c.outputBuffer.IsEmpty() {
+		if c.writeProbe.active() {
+			c.writeProbe.markFlushDone()
+		}
 		return nil
+	}
+	// 没写完：注册 EPOLLOUT 交给 poller 续写，本 goroutine 阻塞等。
+	// **这条慢路径没有拆开** —— 后续的写发生在 poller 的 outputs/outputAck 上。
+	// 只标记出来，让分析侧知道这条样本的分解不完整。
+	if c.writeProbe.active() {
+		c.writeProbe.markWaited()
 	}
 	err = c.operator.Control(PollR2RW)
 	if err != nil {
 		return Exception(err, "when flush")
 	}
 
-	return c.waitFlush()
+	werr := c.waitFlush()
+	if c.writeProbe.active() {
+		c.writeProbe.markFlushDone()
+	}
+	return werr
 }
 
 func (c *connection) waitFlush() (err error) {
