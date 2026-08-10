@@ -109,17 +109,35 @@ func (c *connection) inputAck(n int) (err error) {
 	}
 
 	needTrigger := true
+	marked := false
 	if length == n { // first start onRequest
+		// mesh-lab 打点（**服务端路径**）：数据已进 LinkBuffer，
+		// 即将把请求派发给处理 goroutine。
+		//
+		// 交接点分两条路，必须各记各的：
+		//   - 服务端装了 onRequest 回调，交接发生在 onRequest() **内部**，
+		//     一旦处理成功它返回 false，下面那块整个跳过 —— 所以只记下面
+		//     那一处的话，服务端的 trigger 恒为 0，快照必然判为不一致。
+		//     实测 1000 条只有 1 条通过校验，就是这么来的。
+		//   - 客户端没有回调，onRequest() 直接返回 true，走下面 triggerRead。
+		if c.readProbe.active() && c.onRequestCallback.Load() != nil {
+			c.readProbe.markTrigger()
+			marked = true
+		}
 		needTrigger = c.onRequest()
 	}
 	if needTrigger && length >= int(atomic.LoadInt64(&c.waitReadSize)) {
-		// mesh-lab 打点：数据已进 LinkBuffer，即将通知等待方。
+		// mesh-lab 打点（**客户端路径**）：数据已进 LinkBuffer，即将通知等待方。
 		// 记在 triggerRead 之前——channel 发送就是与 RPC goroutine 之间的
 		// 同步边，之后再写就没有可见性保证了。
 		//
-		// 这个点与 Kitex 侧 mesh_first_byte 之差 = **goroutine 调度延迟**，
-		// 是整套插桩里唯一能量出「数据到了但还没被调度起来」的地方。
-		if c.readProbe.active() {
+		// 这个点与 Kitex 侧 mesh_first_byte（客户端）/ mesh_netpoll_onread
+		// （服务端）之差 = **goroutine 调度延迟**，是整套插桩里唯一能量出
+		// 「数据到了但还没被调度起来」的地方。
+		//
+		// marked 防止两条路都命中时把 rounds 多加一次（服务端 onRequest
+		// 未处理成功时会走到这里）。
+		if c.readProbe.active() && !marked {
 			c.readProbe.markTrigger()
 		}
 		c.triggerRead(nil)
